@@ -1,34 +1,56 @@
+import pandas as pd
 import csv
 from pathlib import Path
 from datetime import datetime
+import re
+
 
 def read_dataset(file_path, domain):
 
     records = []
-
     file_path = Path(file_path)
 
-    with open(file_path, "r", encoding="utf-8-sig", newline="") as file:
+    try:
+        with open(file_path, "r", encoding="utf-8-sig", newline="") as file:
 
-        reader = csv.DictReader(file)
+            reader = csv.DictReader(file)
 
-        for row_number, row in enumerate(reader, start=2):
+            try:
+                for row_number, row in enumerate(reader, start=2):
 
-            record = {
-                "domain": domain,
-                "source_text": row.get("Text"),
-                "summary_text": row.get("Summary"),
-                "source_file": file_path.name,
-                "row_number": row_number
-            }
+                    record = {
+                        "domain": domain,
+                        "source_text": row.get("Text"),
+                        "summary_text": row.get("Summary"),
+                        "source_file": file_path.name,
+                        "row_number": row_number
+                    }
 
-            # Check whether the row contains unexpected extra columns
-            if None in row:
-                record["_read_error"] = "Unexpected extra columns in CSV row"
+                    # Extra values mean the CSV row has too many columns
+                    if None in row:
+                        record["_read_error"] = (
+                            "Unexpected extra columns in CSV row"
+                        )
 
-            records.append(record)
+                    records.append(record)
+
+            except (csv.Error, ValueError, IndexError) as error:
+
+                # Preserve the faulty row information for the audit
+                records.append({
+                    "domain": domain,
+                    "source_text": "",
+                    "summary_text": "",
+                    "source_file": file_path.name,
+                    "row_number": reader.line_num,
+                    "_read_error": f"CSV reading error: {error}"
+                })
+
+    except OSError as error:
+        raise OSError(f"Could not open {file_path}: {error}")
 
     return records
+
 
 
 def validate_record(record):
@@ -170,3 +192,163 @@ def write_audit_log(total_records, valid_records, invalid_records, log_path):
                 file.write(f"Row number: {record['row_number']}\n")
 
     print("Audit log created successfully..!")
+
+class MalayalamSummaryEvaluator:
+
+    def __init__(self):
+        self.df = None
+        self.results = []
+
+    def load_from_csv(self, file_path):
+        self.df = pd.read_csv(file_path)
+
+        print("Dataset loaded successfully!")
+        print("Total records:", len(self.df))
+
+        return self.df
+
+    
+    def score_extractive_sentences(self, top_k=2):
+
+        if top_k <= 0:
+            raise ValueError("top_k must be greater than zero")
+
+        if self.df is None:
+            raise ValueError("Please load the dataset first")
+
+        results = []
+
+        for _, row in self.df.iterrows():
+
+            source = row["source_text"]
+            reference = row["summary_text"]
+
+            # Split source text into individual sentences
+            sentences = re.split(r"[.!?।]+", source)
+
+            # Convert reference summary into a set of words
+            reference_words = set(re.findall(r"\w+", reference.lower()))
+
+            sentence_scores = []
+
+            for index, sentence in enumerate(sentences):
+
+                sentence = sentence.strip()
+
+                if not sentence:
+                    continue
+
+                # Convert sentence into a set of words
+                sentence_words = set(re.findall(r"\w+", sentence.lower()))
+
+                if not sentence_words:
+                    continue
+
+                # Find common words between sentence and reference
+                common_words = sentence_words.intersection(reference_words)
+
+                # Calculate overlap score
+                score = len(common_words) / len(sentence_words)
+
+                sentence_scores.append({
+                    "index": index,
+                    "sentence": sentence,
+                    "score": score
+                })
+
+            # Select the top K scoring sentences
+            top_sentences = sorted(
+                sentence_scores,
+                key=lambda x: x["score"],
+                reverse=True
+            )[:top_k]
+
+            # Restore original sentence order
+            top_sentences.sort(key=lambda x: x["index"])
+
+            extracted_summary = " ".join(
+                item["sentence"] for item in top_sentences
+            )
+
+            results.append({
+                "domain": row["domain"],
+                "reference_summary": reference,
+                "extracted_summary": extracted_summary,
+                "selected_sentences": top_sentences
+            })
+
+        self.results = results
+        return self.results
+
+
+    def summary_report(self):
+
+        if not self.results:
+            raise ValueError(
+                "No evaluation results found. Run score_extractive_sentences() first."
+            )
+
+        report_data = []
+
+        for result in self.results:
+
+            selected = result["selected_sentences"]
+
+            if selected:
+                average_score = sum(
+                    sentence["score"] for sentence in selected
+                ) / len(selected)
+            else:
+                average_score = 0
+
+            report_data.append({
+                "domain": result["domain"],
+                "average_score": average_score,
+                "selected_sentence_count": len(selected),
+                "has_extracted_summary": bool(result["extracted_summary"])
+            })
+
+            report_df = pd.DataFrame(report_data)
+
+         # Overall statistics
+        total_documents = len(report_df)
+
+        documents_with_summary = report_df[
+            report_df["has_extracted_summary"]
+        ]
+
+        average_score = report_df["average_score"].mean()
+
+        average_sentences = report_df[
+            "selected_sentence_count"
+        ].mean()
+
+        print("\nMALAYALAM SUMMARIZATION EVALUATION REPORT")
+        print("=" * 45)
+
+        print("Total documents evaluated:", total_documents)
+
+        print(
+        "Documents with extracted summaries:",
+        len(documents_with_summary)
+        )
+
+        print("Average sentence overlap score:", round(average_score, 4))
+
+        print(
+            "Average selected sentences per document:",
+            round(average_sentences, 2)
+        )
+
+        # Domain-wise statistics
+        domain_report = report_df.groupby("domain").agg(
+            total_documents=("domain", "count"),
+            average_score=("average_score", "mean"),
+            average_selected_sentences=("selected_sentence_count", "mean")
+        )
+
+        print("\nDOMAIN-WISE EVALUATION")
+        print("=" * 45)
+        print(domain_report.round(4))
+
+        return report_df, domain_report
