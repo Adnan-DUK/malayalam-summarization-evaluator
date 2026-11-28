@@ -537,6 +537,8 @@ if __name__ == "__main__":
     print("\nQ4 RESULTS")
     print("Average compression ratio:",
           np.mean(results["Q4"]["compression_ratio"]))
+    print("Average novel word percentage:",
+      np.mean(results["Q4"]["novel_percentages"]))
 
     print("\nQ5 RESULTS")
     print("Very short summaries:", results["Q5"]["very_short_count"])
